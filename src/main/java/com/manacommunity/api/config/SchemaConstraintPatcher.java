@@ -1,0 +1,618 @@
+package com.manacommunity.api.config;
+
+import jakarta.annotation.PostConstruct;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.BeansException;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.config.BeanDefinition;
+import org.springframework.beans.factory.config.BeanFactoryPostProcessor;
+import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
+import org.springframework.context.annotation.Configuration;
+import org.springframework.stereotype.Component;
+
+import javax.sql.DataSource;
+import java.sql.Connection;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+/**
+ * Runs DDL patches before Hibernate initialises, fixing check constraints
+ * that Hibernate's ddl-auto:update won't touch on existing tables.
+ */
+@Configuration
+public class SchemaConstraintPatcher {
+
+    @Component
+    public static class ConstraintPatcherDependencyRegistrar implements BeanFactoryPostProcessor {
+        private static final Logger log = LoggerFactory.getLogger(ConstraintPatcherDependencyRegistrar.class);
+
+        @Override
+        public void postProcessBeanFactory(ConfigurableListableBeanFactory beanFactory) throws BeansException {
+            try {
+                String[] beanNames = beanFactory.getBeanNamesForType(
+                        jakarta.persistence.EntityManagerFactory.class, true, false);
+                for (String beanName : beanNames) {
+                    BeanDefinition def = beanFactory.getBeanDefinition(beanName);
+                    String[] existing = def.getDependsOn();
+                    List<String> deps = existing == null ? new ArrayList<>() : new ArrayList<>(Arrays.asList(existing));
+                    if (!deps.contains("constraintPatcher")) {
+                        deps.add("constraintPatcher");
+                        def.setDependsOn(deps.toArray(new String[0]));
+                    }
+                }
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher dependency registration failed: {}", e.getMessage());
+            }
+        }
+    }
+
+    @Component("constraintPatcher")
+    public static class ConstraintPatcher {
+        private static final Logger log = LoggerFactory.getLogger(ConstraintPatcher.class);
+
+        @Autowired
+        private DataSource dataSource;
+
+        @PostConstruct
+        public void patch() {
+            try (Connection conn = dataSource.getConnection()) {
+                String jdbcUrl = conn.getMetaData().getURL().toLowerCase();
+                if (jdbcUrl.contains("h2") || jdbcUrl.contains(":mem:")) {
+                    log.info("H2 database detected; skipping PostgreSQL constraint patching.");
+                    return;
+                }
+            } catch (Exception e) {
+                log.warn("Could not determine DB type; skipping constraint patch: {}", e.getMessage());
+                return;
+            }
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                // Drop both possible names — original migration used chk_tournament_type,
+                // Hibernate ddl-auto:update generates tournament_config_tournament_type_check.
+                stmt.execute("""
+                        ALTER TABLE manacommunity.tournament_config
+                            DROP CONSTRAINT IF EXISTS chk_tournament_type,
+                            DROP CONSTRAINT IF EXISTS tournament_config_tournament_type_check
+                        """);
+
+                stmt.execute("""
+                        ALTER TABLE manacommunity.tournament_config
+                            ADD CONSTRAINT chk_tournament_type CHECK (tournament_type IN (
+                                'KNOCKOUT','GROUP_KNOCKOUT','ROUND_ROBIN',
+                                'DOUBLE_ELIMINATION','SWISS','SUPER_LEAGUE',
+                                'KNOCKOUT_SINGLE','KNOCKOUT_DOUBLE',
+                                'GROUP_PLAYOFF','LEAGUE','CUSTOM'
+                            ))
+                        """);
+
+                log.info("tournament_config tournament_type constraint patched with extended values.");
+
+                // Drop and recreate tournament_match status constraint to include DRAFT and BYE
+                stmt.execute("""
+                        DO $$
+                        BEGIN
+                          IF to_regclass('manacommunity.tournament_match') IS NOT NULL THEN
+                            ALTER TABLE manacommunity.tournament_match
+                                DROP CONSTRAINT IF EXISTS tournament_match_status_check;
+                                
+                            ALTER TABLE manacommunity.tournament_match
+                                ADD CONSTRAINT tournament_match_status_check CHECK (status IN (
+                                    'DRAFT','PUBLISHED','SCHEDULED','LIVE','COMPLETED','POSTPONED','CANCELLED','BYE','AUTO_ADVANCED'
+                                ));
+                          END IF;
+                        END $$;
+                        """);
+                log.info("tournament_match status constraint patched to support DRAFT.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher failed: {}", e.getMessage(), e);
+            }
+
+            // Independent patch: ensure tournament_match.config_id has ON DELETE CASCADE
+            // so deleting/clearing a config removes its matches in one DB operation.
+            // Idempotent — does nothing once the cascade FK is already in place.
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                stmt.execute("""
+                        DO $$
+                        DECLARE
+                          existing_fk text;
+                          col_attnum  smallint;
+                        BEGIN
+                          -- Skip on fresh databases where the table isn't created yet.
+                          IF to_regclass('manacommunity.tournament_match') IS NULL THEN
+                            RETURN;
+                          END IF;
+
+                          -- Already cascading? Nothing to do.
+                          IF EXISTS (
+                            SELECT 1 FROM pg_constraint con
+                            JOIN pg_class rel ON rel.oid = con.conrelid
+                            JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                            WHERE nsp.nspname = 'manacommunity'
+                              AND rel.relname = 'tournament_match'
+                              AND con.conname = 'fk_tournament_match_config'
+                              AND con.contype = 'f'
+                              AND con.confdeltype = 'c'
+                          ) THEN
+                            RETURN;
+                          END IF;
+
+                          SELECT a.attnum INTO col_attnum
+                          FROM pg_attribute a
+                          JOIN pg_class rel ON rel.oid = a.attrelid
+                          JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                          WHERE nsp.nspname = 'manacommunity'
+                            AND rel.relname = 'tournament_match'
+                            AND a.attname = 'config_id';
+
+                          -- Drop any existing FK defined on config_id (e.g. a non-cascading one).
+                          FOR existing_fk IN
+                            SELECT con.conname
+                            FROM pg_constraint con
+                            JOIN pg_class rel ON rel.oid = con.conrelid
+                            JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                            WHERE nsp.nspname = 'manacommunity'
+                              AND rel.relname = 'tournament_match'
+                              AND con.contype = 'f'
+                              AND con.conkey = ARRAY[col_attnum]
+                          LOOP
+                            EXECUTE format('ALTER TABLE manacommunity.tournament_match DROP CONSTRAINT %I', existing_fk);
+                          END LOOP;
+
+                          ALTER TABLE manacommunity.tournament_match
+                            ADD CONSTRAINT fk_tournament_match_config
+                            FOREIGN KEY (config_id)
+                            REFERENCES manacommunity.tournament_config(id)
+                            ON DELETE CASCADE;
+                        END $$;
+                        """);
+
+                log.info("tournament_match.config_id FK patched with ON DELETE CASCADE.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher cascade-FK patch failed: {}", e.getMessage(), e);
+            }
+
+            // Independent patch: add secondary indexes on foreign-key columns.
+            // PostgreSQL does NOT auto-index FK columns, so joins, filters and
+            // cascade-delete checks do full table scans without these. Idempotent
+            // (CREATE INDEX IF NOT EXISTS) and column-existence guarded, so any
+            // listed (table, column) that doesn't exist is simply skipped.
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                stmt.execute("""
+                        DO $$
+                        DECLARE
+                          fk record;
+                        BEGIN
+                          FOR fk IN
+                            SELECT * FROM (VALUES
+                              ('tournament_config','sport_id'),
+                              ('tournament_config','community_id'),
+                              ('tournament_config','event_id'),
+                              ('tournament_config','venue_id'),
+                              ('tournament_config','created_by'),
+                              ('tournament_match','config_id'),
+                              ('tournament_match','group_id'),
+                              ('tournament_match','team_a_id'),
+                              ('tournament_match','team_b_id'),
+                              ('tournament_match','venue_id'),
+                              ('tournament_match','court_id'),
+                              ('tournament_match','winner_team_id'),
+                              ('tournament_group','config_id'),
+                              ('group_team_standing','group_id'),
+                              ('group_team_standing','team_id'),
+                              ('sports_event','sport_id'),
+                              ('sports_event','community_id'),
+                              ('sports_event','venue_id'),
+                              ('sports_event','event_id'),
+                              ('sports_event','category_id'),
+                              ('sports_event','created_by'),
+                              ('sports_event','tournament_id'),
+                              ('event_registration','event_id'),
+                              ('event_registration','user_id'),
+                              ('event_registration','category_id'),
+                              ('event_registration','partner_user_id'),
+                              ('sports_event_registration','event_id'),
+                              ('sports_event_registration','user_id'),
+                              ('sports_event_registration','category_id'),
+                              ('sports_event_registration','partner_user_id'),
+                              ('app_user','role_id'),
+                              ('app_user','community_id'),
+                              ('roles','community_id'),
+                              ('court','venue_id'),
+                              ('event_sponsor','event_id'),
+                              ('sports_event_sponsor','event_id'),
+                              ('sports_event_sponsor','tournament_id'),
+                              ('auction_team','config_id'),
+                              ('auction_team','owner_user_id'),
+                              ('auction_team','captain_user_id'),
+                              ('auction_player','config_id'),
+                              ('auction_player','user_id'),
+                              ('auction_player','assigned_team_id'),
+                              ('auction_bid','config_id'),
+                              ('auction_bid','player_id'),
+                              ('auction_bid','team_id'),
+                              ('auction_bid','bid_by_user_id'),
+                              ('auction_session_log','config_id'),
+                              ('auction_session_log','player_id'),
+                              ('auction_session_log','team_id'),
+                              ('auction_session_log','performed_by_user_id')
+                            ) AS t(tbl, col)
+                          LOOP
+                            IF EXISTS (
+                              SELECT 1 FROM information_schema.columns
+                              WHERE table_schema = 'manacommunity'
+                                AND table_name = fk.tbl
+                                AND column_name = fk.col
+                            ) THEN
+                              EXECUTE format(
+                                'CREATE INDEX IF NOT EXISTS %I ON manacommunity.%I (%I)',
+                                'idx_' || fk.tbl || '_' || fk.col, fk.tbl, fk.col);
+                            END IF;
+                          END LOOP;
+                        END $$;
+                        """);
+
+                log.info("Foreign-key column indexes ensured.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher FK-index patch failed: {}", e.getMessage(), e);
+            }
+
+            // Independent patch: enforce roles.community_id -> community(id) as a real FK.
+            // Added NOT VALID so it enforces new/updated rows without failing on any
+            // pre-existing orphan data; idempotent and guarded on table existence.
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                stmt.execute("""
+                        DO $$
+                        BEGIN
+                          IF to_regclass('manacommunity.roles') IS NOT NULL
+                             AND to_regclass('manacommunity.community') IS NOT NULL
+                             AND NOT EXISTS (
+                               SELECT 1 FROM pg_constraint con
+                               JOIN pg_class rel ON rel.oid = con.conrelid
+                               JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                               WHERE nsp.nspname = 'manacommunity'
+                                 AND rel.relname = 'roles'
+                                 AND con.conname = 'fk_roles_community'
+                                 AND con.contype = 'f'
+                             ) THEN
+                            ALTER TABLE manacommunity.roles
+                              ADD CONSTRAINT fk_roles_community
+                              FOREIGN KEY (community_id)
+                              REFERENCES manacommunity.community(id)
+                              NOT VALID;
+                          END IF;
+                        END $$;
+                        """);
+
+                // Validate the FK against existing rows once data is clean. If orphan
+                // community_id values exist, validation fails gracefully (NOTICE) and the
+                // FK stays NOT VALID — still enforcing new/updated rows. Idempotent: skips
+                // once the constraint is already validated.
+                stmt.execute("""
+                        DO $$
+                        DECLARE
+                          is_valid boolean;
+                        BEGIN
+                          SELECT con.convalidated INTO is_valid
+                          FROM pg_constraint con
+                          JOIN pg_class rel ON rel.oid = con.conrelid
+                          JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                          WHERE nsp.nspname = 'manacommunity'
+                            AND rel.relname = 'roles'
+                            AND con.conname = 'fk_roles_community'
+                            AND con.contype = 'f';
+
+                          IF is_valid IS NOT NULL AND is_valid = false THEN
+                            BEGIN
+                              ALTER TABLE manacommunity.roles VALIDATE CONSTRAINT fk_roles_community;
+                            EXCEPTION WHEN others THEN
+                              RAISE NOTICE 'fk_roles_community left NOT VALID (orphan roles.community_id rows?): %', SQLERRM;
+                            END;
+                          END IF;
+                        END $$;
+                        """);
+
+                log.info("roles.community_id FK to community ensured.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher roles-community FK patch failed: {}", e.getMessage(), e);
+            }
+
+            // One-time data migration (idempotent): copy legacy event_sponsor rows into
+            // the consolidated sports_event_sponsor table (tournament_id null). Guarded on
+            // the legacy table still existing (skipped on fresh DBs) and on NOT EXISTS so
+            // it never duplicates. The legacy event_sponsor rows are left untouched.
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                stmt.execute("""
+                        DO $$
+                        BEGIN
+                          IF to_regclass('manacommunity.event_sponsor') IS NOT NULL
+                             AND to_regclass('manacommunity.sports_event_sponsor') IS NOT NULL THEN
+                            INSERT INTO manacommunity.sports_event_sponsor
+                              (event_id, tournament_id, category, name, url, created_at)
+                            SELECT es.event_id, NULL, es.category, es.name, es.url, es.created_at
+                            FROM manacommunity.event_sponsor es
+                            WHERE NOT EXISTS (
+                              SELECT 1 FROM manacommunity.sports_event_sponsor s
+                              WHERE s.event_id = es.event_id
+                                AND s.name = es.name
+                                AND s.category = es.category);
+                          END IF;
+                        END $$;
+                        """);
+
+                log.info("event_sponsor -> sports_event_sponsor backfill ensured.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher sponsor-backfill failed: {}", e.getMessage(), e);
+            }
+
+            // One-time data migration (idempotent): copy PENDING (sent=false) legacy
+            // event_notification_schedule rows into sports_notification_scheduler so they
+            // still fire through the single remaining loop. Already-sent rows are skipped
+            // so nothing is re-sent. Guarded on the legacy table existing + NOT EXISTS.
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                stmt.execute("""
+                        DO $$
+                        BEGIN
+                          IF to_regclass('manacommunity.event_notification_schedule') IS NOT NULL
+                             AND to_regclass('manacommunity.sports_notification_scheduler') IS NOT NULL THEN
+                            INSERT INTO manacommunity.sports_notification_scheduler
+                              (event_id, tournament_id, trigger_key, label, offset_minutes, enabled,
+                               title, body, recipients, channels, priority, is_custom, sent, notify_at, created_at)
+                            SELECT e.event_id, NULL, e.type, COALESCE(e.type,'Reminder'), 0, true,
+                                   COALESCE(e.title,'Reminder'), COALESCE(e.body,''),
+                                   'Registered Players', 'push,email', 'NORMAL', true,
+                                   false, e.notify_at, e.created_at
+                            FROM manacommunity.event_notification_schedule e
+                            WHERE e.sent = false
+                              AND NOT EXISTS (
+                                SELECT 1 FROM manacommunity.sports_notification_scheduler s
+                                WHERE s.event_id = e.event_id
+                                  AND s.notify_at = e.notify_at
+                                  AND s.title = COALESCE(e.title,'Reminder'));
+                          END IF;
+                        END $$;
+                        """);
+
+                log.info("event_notification_schedule -> sports_notification_scheduler backfill ensured.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher notification-backfill failed: {}", e.getMessage(), e);
+            }
+
+            // Ensure the sports_event_registration.email column exists before Hibernate
+            // validates (prod runs ddl-auto=validate). Idempotent + table-guarded.
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                stmt.execute("""
+                        DO $$
+                        BEGIN
+                          IF to_regclass('manacommunity.sports_event_registration') IS NOT NULL THEN
+                            ALTER TABLE manacommunity.sports_event_registration
+                              ADD COLUMN IF NOT EXISTS email varchar(255);
+                          END IF;
+                        END $$;
+                        """);
+
+                log.info("sports_event_registration.email column ensured.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher email-column patch failed: {}", e.getMessage(), e);
+            }
+
+            // Ensure the app_user brute-force lockout columns exist before Hibernate
+            // validates (prod runs ddl-auto=validate). Idempotent + table-guarded.
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                stmt.execute("""
+                        DO $$
+                        BEGIN
+                          IF to_regclass('manacommunity.app_user') IS NOT NULL THEN
+                            ALTER TABLE manacommunity.app_user
+                              ADD COLUMN IF NOT EXISTS failed_login_attempts integer NOT NULL DEFAULT 0;
+                            ALTER TABLE manacommunity.app_user
+                              ADD COLUMN IF NOT EXISTS locked_until timestamp;
+                          END IF;
+                        END $$;
+                        """);
+
+                log.info("app_user lockout columns (failed_login_attempts, locked_until) ensured.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher lockout-column patch failed: {}", e.getMessage(), e);
+            }
+
+            // Ensure sports_event.uuid (public link id) and admin_approval_required exist
+            // before Hibernate validates (prod runs ddl-auto=validate). Backfills any
+            // pre-existing rows with a fresh UUID, then adds the unique index the entity
+            // declares. Requires pgcrypto's gen_random_uuid(); falls back gracefully.
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                stmt.execute("""
+                        DO $$
+                        BEGIN
+                          IF to_regclass('manacommunity.sports_event') IS NOT NULL THEN
+                            CREATE EXTENSION IF NOT EXISTS pgcrypto;
+
+                            ALTER TABLE manacommunity.sports_event
+                              ADD COLUMN IF NOT EXISTS uuid uuid;
+                            ALTER TABLE manacommunity.sports_event
+                              ADD COLUMN IF NOT EXISTS admin_approval_required boolean NOT NULL DEFAULT true;
+
+                            UPDATE manacommunity.sports_event
+                              SET uuid = gen_random_uuid()
+                              WHERE uuid IS NULL;
+
+                            CREATE UNIQUE INDEX IF NOT EXISTS idx_sports_event_uuid
+                              ON manacommunity.sports_event (uuid);
+                          END IF;
+                        END $$;
+                        """);
+
+                log.info("sports_event uuid + admin_approval_required columns ensured.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher sports_event uuid/approval patch failed: {}", e.getMessage(), e);
+            }
+
+            // Ensure the email_otp table exists before Hibernate validates (prod runs
+            // ddl-auto=validate, which won't create new entity tables). Idempotent.
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                stmt.execute("""
+                        CREATE TABLE IF NOT EXISTS manacommunity.email_otp (
+                            id          BIGSERIAL PRIMARY KEY,
+                            email       VARCHAR(255) NOT NULL,
+                            code_hash   VARCHAR(100) NOT NULL,
+                            expires_at  TIMESTAMP NOT NULL,
+                            attempts    INTEGER NOT NULL DEFAULT 0,
+                            consumed    BOOLEAN NOT NULL DEFAULT false,
+                            verified    BOOLEAN NOT NULL DEFAULT false,
+                            verified_at TIMESTAMP,
+                            created_at  TIMESTAMP NOT NULL DEFAULT now()
+                        )
+                        """);
+                stmt.execute("CREATE INDEX IF NOT EXISTS idx_email_otp_email ON manacommunity.email_otp (email)");
+                stmt.execute("CREATE INDEX IF NOT EXISTS idx_email_otp_created_at ON manacommunity.email_otp (created_at)");
+
+                log.info("email_otp table ensured.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher email_otp table patch failed: {}", e.getMessage(), e);
+            }
+
+            // Ensure the chat tables exist before Hibernate validates (prod runs
+            // ddl-auto=validate, which won't create new entity tables). Idempotent.
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                stmt.execute("""
+                        CREATE TABLE IF NOT EXISTS manacommunity.chat_conversation (
+                            id              BIGSERIAL PRIMARY KEY,
+                            type            VARCHAR(20) NOT NULL DEFAULT 'DIRECT',
+                            title           VARCHAR(120),
+                            community_id    BIGINT,
+                            last_message    TEXT,
+                            last_message_at TIMESTAMP,
+                            created_at      TIMESTAMP NOT NULL DEFAULT now(),
+                            updated_at      TIMESTAMP NOT NULL DEFAULT now()
+                        )
+                        """);
+
+                stmt.execute("""
+                        CREATE TABLE IF NOT EXISTS manacommunity.chat_participant (
+                            id              BIGSERIAL PRIMARY KEY,
+                            conversation_id BIGINT NOT NULL,
+                            user_id         BIGINT NOT NULL,
+                            last_read_at    TIMESTAMP,
+                            created_at      TIMESTAMP NOT NULL DEFAULT now(),
+                            CONSTRAINT uk_chat_participant_conv_user UNIQUE (conversation_id, user_id)
+                        )
+                        """);
+
+                stmt.execute("""
+                        CREATE TABLE IF NOT EXISTS manacommunity.chat_message (
+                            id              BIGSERIAL PRIMARY KEY,
+                            conversation_id BIGINT NOT NULL,
+                            sender_id       BIGINT,
+                            type            VARCHAR(20) NOT NULL DEFAULT 'TEXT',
+                            content         TEXT NOT NULL,
+                            created_at      TIMESTAMP NOT NULL DEFAULT now()
+                        )
+                        """);
+
+                stmt.execute("CREATE INDEX IF NOT EXISTS idx_chat_participant_user ON manacommunity.chat_participant (user_id)");
+                stmt.execute("CREATE INDEX IF NOT EXISTS idx_chat_participant_conv ON manacommunity.chat_participant (conversation_id)");
+                stmt.execute("CREATE INDEX IF NOT EXISTS idx_chat_message_conv ON manacommunity.chat_message (conversation_id)");
+
+                log.info("chat tables ensured.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher chat table patch failed: {}", e.getMessage(), e);
+            }
+
+            // Ensure the chat child-table FKs to chat_conversation cascade on delete,
+            // so removing a conversation also removes its messages + participants in
+            // one DB operation (Hibernate's generated FKs are NO ACTION). Idempotent:
+            // finds the existing FK on each column by name, drops it, and re-adds a
+            // named cascading FK; skips once our cascading FK is already in place.
+            try (Connection conn = dataSource.getConnection();
+                 Statement stmt = conn.createStatement()) {
+
+                stmt.execute("""
+                        DO $$
+                        DECLARE
+                          rec         record;
+                          existing_fk text;
+                          col_attnum  smallint;
+                        BEGIN
+                          FOR rec IN
+                            SELECT * FROM (VALUES
+                              ('chat_message','conversation_id','fk_chat_message_conversation'),
+                              ('chat_participant','conversation_id','fk_chat_participant_conversation')
+                            ) AS t(child, col, fkname)
+                          LOOP
+                            -- Skip on fresh databases where the table isn't created yet.
+                            CONTINUE WHEN to_regclass('manacommunity.' || rec.child) IS NULL;
+
+                            -- Already cascading under our name? Nothing to do.
+                            IF EXISTS (
+                              SELECT 1 FROM pg_constraint con
+                              JOIN pg_class rel ON rel.oid = con.conrelid
+                              JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                              WHERE nsp.nspname = 'manacommunity'
+                                AND rel.relname = rec.child
+                                AND con.conname = rec.fkname
+                                AND con.contype = 'f'
+                                AND con.confdeltype = 'c'
+                            ) THEN
+                              CONTINUE;
+                            END IF;
+
+                            SELECT a.attnum INTO col_attnum
+                            FROM pg_attribute a
+                            JOIN pg_class rel ON rel.oid = a.attrelid
+                            JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                            WHERE nsp.nspname = 'manacommunity'
+                              AND rel.relname = rec.child
+                              AND a.attname = rec.col;
+
+                            -- Drop any existing FK defined on that column (non-cascading one).
+                            FOR existing_fk IN
+                              SELECT con.conname
+                              FROM pg_constraint con
+                              JOIN pg_class rel ON rel.oid = con.conrelid
+                              JOIN pg_namespace nsp ON nsp.oid = rel.relnamespace
+                              WHERE nsp.nspname = 'manacommunity'
+                                AND rel.relname = rec.child
+                                AND con.contype = 'f'
+                                AND con.conkey = ARRAY[col_attnum]
+                            LOOP
+                              EXECUTE format('ALTER TABLE manacommunity.%I DROP CONSTRAINT %I', rec.child, existing_fk);
+                            END LOOP;
+
+                            EXECUTE format(
+                              'ALTER TABLE manacommunity.%I ADD CONSTRAINT %I FOREIGN KEY (%I) '
+                              || 'REFERENCES manacommunity.chat_conversation(id) ON DELETE CASCADE',
+                              rec.child, rec.fkname, rec.col);
+                          END LOOP;
+                        END $$;
+                        """);
+
+                log.info("chat child-table FKs patched with ON DELETE CASCADE.");
+            } catch (Exception e) {
+                log.error("SchemaConstraintPatcher chat cascade-FK patch failed: {}", e.getMessage(), e);
+            }
+        }
+    }
+}
